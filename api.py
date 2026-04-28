@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from threading import Lock
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import psycopg2
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 
+from collector import run_cycle as run_collector_cycle
+from config import load_config, setup_logging
 from ml_config import load_ml_config
-from ml_pipeline import get_latest_training_summary, predict_current_slots, resolve_target_field
+from ml_pipeline import get_latest_training_summary, predict_current_slots, resolve_target_field, run_training_cycle
 
 TABLE_SPECS: dict[str, dict[str, Any]] = {
     "ibex_dayahead": {
@@ -32,6 +38,19 @@ TABLE_SPECS: dict[str, dict[str, Any]] = {
         "default_metric": "last_price",
     },
 }
+
+ACTION_TASKS: dict[str, dict[str, Any]] = {}
+ACTION_TASKS_LOCK = Lock()
+
+
+class MlActionRequest(BaseModel):
+    table: str = Field(default="ibex_during_15")
+    target_field: str | None = Field(default=None)
+
+
+class PredictionActionRequest(MlActionRequest):
+    lookback_hours: int = Field(default=0, ge=0, le=240)
+    lookahead_hours: int = Field(default=72, ge=1, le=240)
 
 
 def get_required_env(name: str) -> str:
@@ -187,6 +206,64 @@ def compute_changes(
 def get_time_window(lookback_hours: int, lookahead_hours: int) -> tuple[datetime, datetime]:
     now_utc = datetime.now(timezone.utc)
     return now_utc - timedelta(hours=lookback_hours), now_utc + timedelta(hours=lookahead_hours)
+
+
+def _store_action_task(task_id: str, payload: dict[str, Any]) -> None:
+    with ACTION_TASKS_LOCK:
+        ACTION_TASKS[task_id] = payload
+
+
+def _update_action_task(task_id: str, **updates: Any) -> None:
+    with ACTION_TASKS_LOCK:
+        task = ACTION_TASKS.get(task_id)
+        if task is None:
+            return
+        task.update(updates)
+
+
+def _list_action_tasks(limit: int) -> list[dict[str, Any]]:
+    with ACTION_TASKS_LOCK:
+        rows = list(ACTION_TASKS.values())
+    rows.sort(key=lambda item: str(item.get("started_at") or ""), reverse=True)
+    return rows[:limit]
+
+
+def _run_action_task(task_id: str, runner) -> None:
+    setup_logging(os.getenv("LOG_LEVEL", "INFO"))
+    try:
+        result = runner()
+        _update_action_task(
+            task_id,
+            status="success",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+            result=result,
+        )
+    except Exception as exc:
+        _update_action_task(
+            task_id,
+            status="failed",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+            error_message=str(exc),
+        )
+
+
+def _enqueue_action(background_tasks: BackgroundTasks, action_type: str, label: str, params: dict[str, Any], runner) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    task_id = str(uuid4())
+    task = {
+        "task_id": task_id,
+        "action_type": action_type,
+        "label": label,
+        "params": params,
+        "status": "running",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "finished_at": None,
+        "result": None,
+        "error_message": None,
+    }
+    _store_action_task(task_id, task)
+    background_tasks.add_task(_run_action_task, task_id, runner)
+    return serialize_value(task, source_tz)
 
 
 app = FastAPI(title="IBEX History API", version="1.0.0")
@@ -535,3 +612,104 @@ def get_current_ml_predictions(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return serialize_value(payload, source_tz)
+
+
+@app.get("/api/actions")
+def get_action_tasks(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    return {"rows": serialize_rows(_list_action_tasks(limit), source_tz)}
+
+
+@app.get("/api/actions/{task_id}")
+def get_action_task(task_id: str) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    with ACTION_TASKS_LOCK:
+        task = ACTION_TASKS.get(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Unknown task id: {task_id}")
+    return serialize_value(task, source_tz)
+
+
+@app.post("/api/actions/collector/run-once")
+def run_collector_once(background_tasks: BackgroundTasks) -> dict[str, Any]:
+    def runner() -> dict[str, Any]:
+        config = load_config()
+        source_tz = get_source_timezone()
+        run_collector_cycle(config=config, source_tz=source_tz)
+        return {
+            "message": "Collector cycle finished.",
+            "collector_name": config.collector_name,
+        }
+
+    return _enqueue_action(
+        background_tasks=background_tasks,
+        action_type="collector_run_once",
+        label="Collector cycle",
+        params={},
+        runner=runner,
+    )
+
+
+@app.post("/api/actions/ml/train-once")
+def run_ml_train_once(request: MlActionRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    table = request.table
+    get_table_spec(table)
+    resolved_target_field = resolve_ml_target_field(table, request.target_field)
+
+    def runner() -> dict[str, Any]:
+        config = replace(load_ml_config(), table_name=table, target_field=resolved_target_field)
+        result = run_training_cycle(config)
+        return {
+            "message": "ML training cycle finished.",
+            "table": table,
+            "target_field": resolved_target_field,
+            "training_result": result,
+        }
+
+    return _enqueue_action(
+        background_tasks=background_tasks,
+        action_type="ml_train_once",
+        label="ML training",
+        params={"table": table, "target_field": resolved_target_field},
+        runner=runner,
+    )
+
+
+@app.post("/api/actions/ml/predict-current")
+def run_prediction_once(request: PredictionActionRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    table = request.table
+    get_table_spec(table)
+    resolved_target_field = resolve_ml_target_field(table, request.target_field)
+
+    def runner() -> dict[str, Any]:
+        config = replace(load_ml_config(), table_name=table, target_field=resolved_target_field)
+        payload = predict_current_slots(
+            config=config,
+            table_name=table,
+            target_field=resolved_target_field,
+            lookback_hours=request.lookback_hours,
+            lookahead_hours=request.lookahead_hours,
+        )
+        return {
+            "message": "Current forecast was generated.",
+            "table": table,
+            "target_field": resolved_target_field,
+            "lookback_hours": request.lookback_hours,
+            "lookahead_hours": request.lookahead_hours,
+            "rows": len(payload.get("rows", [])),
+            "selected_strategy": payload.get("selected_strategy"),
+            "prediction_generated_at_utc": payload.get("prediction_generated_at_utc"),
+        }
+
+    return _enqueue_action(
+        background_tasks=background_tasks,
+        action_type="prediction_run_once",
+        label="Forecast generation",
+        params={
+            "table": table,
+            "target_field": resolved_target_field,
+            "lookback_hours": request.lookback_hours,
+            "lookahead_hours": request.lookahead_hours,
+        },
+        runner=runner,
+    )
