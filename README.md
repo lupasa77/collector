@@ -134,12 +134,15 @@ docker compose up -d --build
 
 4. Open frontend:
 
-- `http://localhost:3000`
+- `http://localhost:${FRONTEND_PORT}` (default: `http://localhost:3015`)
+- `http://172.31.168.2:${FRONTEND_PORT}` (default: `http://172.31.168.2:3015`)
 
 5. Check API:
 
-- `http://localhost:8000/api/health`
-- `http://localhost:8000/docs`
+- `http://localhost:${API_PORT}/api/health` (default: `http://localhost:8015/api/health`)
+- `http://localhost:${API_PORT}/docs` (default: `http://localhost:8015/docs`)
+- `http://172.31.168.2:${API_PORT}/api/health` (default: `http://172.31.168.2:8015/api/health`)
+- `http://172.31.168.2:${API_PORT}/docs` (default: `http://172.31.168.2:8015/docs`)
 
 ## Environment Variables
 
@@ -164,6 +167,8 @@ Collector options:
 API options:
 
 - `API_CORS_ORIGINS` (default `*`)
+- `API_PORT` host port for API publish (default `8015`)
+- `FRONTEND_PORT` host port for UI publish (default `3015`)
 
 ## Running Multiple Collector Instances
 

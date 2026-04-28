@@ -14,16 +14,22 @@ services:
     env_file:
       - .env
     ports:
-      - "8000:8000"
+      - "${API_PORT:-8015}:8000"
   ibex-history-frontend:
     build:
       context: .
       dockerfile: Dockerfile.frontend
-      args:
-        VITE_API_BASE_URL: http://localhost:8000
     container_name: ibex-history-frontend
     restart: unless-stopped
     ports:
-      - "3000:80"
+      - "${FRONTEND_PORT:-3015}:80"
     depends_on:
       - ibex-history-api
+  ibex-self-learning-trainer:
+    build:
+      context: .
+      dockerfile: Dockerfile.ml
+    container_name: ibex-self-learning-trainer
+    restart: unless-stopped
+    env_file:
+      - .env

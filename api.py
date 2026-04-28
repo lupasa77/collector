@@ -12,6 +12,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from psycopg2 import sql
 from psycopg2.extras import RealDictCursor
 
+from ml_config import load_ml_config
+from ml_pipeline import get_latest_training_summary, predict_current_slots, resolve_target_field
+
 TABLE_SPECS: dict[str, dict[str, Any]] = {
     "ibex_dayahead": {
         "history_table": "ibex_dayahead_history",
@@ -128,6 +131,13 @@ def get_table_spec(table: str) -> dict[str, Any]:
     if spec is None:
         raise HTTPException(status_code=400, detail=f"Unsupported table: {table}")
     return spec
+
+
+def resolve_ml_target_field(table: str, target_field: str | None) -> str:
+    try:
+        return resolve_target_field(table, target_field)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def compute_changes(
@@ -419,3 +429,109 @@ def get_slot_evolution(
         "fields": fields,
         "rows": serialize_rows(rows_with_changes, source_tz),
     }
+
+
+@app.get("/api/ml/status")
+def get_ml_status(
+    table: str = Query("ibex_during_15"),
+    target_field: str | None = Query(None),
+) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    resolved_target_field = resolve_ml_target_field(table, target_field)
+    config = load_ml_config()
+    summary = get_latest_training_summary(
+        config=config,
+        table_name=table,
+        target_field=resolved_target_field,
+    )
+    if summary is None:
+        return {
+            "status": "unknown",
+            "table": table,
+            "target_field": resolved_target_field,
+            "message": "No ML training runs yet.",
+            "latest_run": None,
+        }
+
+    return {
+        "status": summary.get("status", "unknown"),
+        "table": table,
+        "target_field": resolved_target_field,
+        "latest_run": serialize_value(summary, source_tz),
+    }
+
+
+@app.get("/api/ml/runs")
+def get_ml_runs(
+    table: str = Query("ibex_during_15"),
+    target_field: str | None = Query(None),
+    limit: int = Query(30, ge=1, le=200),
+) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    resolved_target_field = resolve_ml_target_field(table, target_field)
+    rows = fetch_all(
+        """
+        SELECT
+            id,
+            model_name,
+            table_name,
+            target_field,
+            selected_strategy,
+            candidate_model_name,
+            started_at,
+            finished_at,
+            status,
+            train_rows,
+            test_rows,
+            train_slots,
+            test_slots,
+            window_start,
+            window_end,
+            evaluation_start,
+            evaluation_end,
+            metrics_json,
+            top_correlations_json,
+            feature_importances_json,
+            feature_columns_json,
+            artifact_sha256,
+            error_message
+        FROM ml_training_runs
+        WHERE table_name = %s
+          AND target_field = %s
+        ORDER BY started_at DESC
+        LIMIT %s;
+        """,
+        (table, resolved_target_field, limit),
+    )
+    return {
+        "table": table,
+        "target_field": resolved_target_field,
+        "rows": serialize_rows(rows, source_tz),
+    }
+
+
+@app.get("/api/ml/predictions/current")
+def get_current_ml_predictions(
+    table: str = Query("ibex_during_15"),
+    target_field: str | None = Query(None),
+    lookback_hours: int = Query(0, ge=0, le=240),
+    lookahead_hours: int = Query(72, ge=1, le=240),
+) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    resolved_target_field = resolve_ml_target_field(table, target_field)
+    config = load_ml_config()
+
+    try:
+        payload = predict_current_slots(
+            config=config,
+            table_name=table,
+            target_field=resolved_target_field,
+            lookback_hours=lookback_hours,
+            lookahead_hours=lookahead_hours,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return serialize_value(payload, source_tz)
