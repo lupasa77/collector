@@ -889,11 +889,6 @@ def predict_current_slots(
 
     with create_connection(config.base_config) as conn:
         artifact = _load_latest_artifact(conn, resolved_table, resolved_target)
-        if artifact is None:
-            raise LookupError(
-                f"No successful ML artifact found yet for table={resolved_table}, target_field={resolved_target}."
-            )
-
         current_raw = build_current_snapshot_dataset(
             conn=conn,
             table_name=resolved_table,
@@ -907,12 +902,32 @@ def predict_current_slots(
         table_name=resolved_table,
         target_field=resolved_target,
     )
+    fallback_to_baseline = artifact is None
+    fallback_message = None
+    if fallback_to_baseline:
+        artifact = {
+            "selected_strategy": "naive_current_value",
+            "feature_columns": generated_features,
+            "model": None,
+            "model_name": None,
+            "candidate_model_name": None,
+            "metrics": None,
+            "top_correlations": [],
+            "feature_importances": [],
+        }
+        fallback_message = (
+            f"No successful ML artifact found yet for table={resolved_table}, "
+            f"target_field={resolved_target}. Baseline forecast is used instead."
+        )
+
     if current_df.empty:
         return {
             "table": resolved_table,
             "target_field": resolved_target,
             "selected_strategy": artifact.get("selected_strategy", "naive_current_value"),
             "prediction_generated_at_utc": prediction_generated_at.isoformat(),
+            "artifact_available": not fallback_to_baseline,
+            "message": fallback_message,
             "rows": [],
         }
 
@@ -963,6 +978,8 @@ def predict_current_slots(
         "selected_strategy": selected_strategy,
         "artifact_model_name": artifact.get("model_name"),
         "candidate_model_name": artifact.get("candidate_model_name"),
+        "artifact_available": not fallback_to_baseline,
+        "message": fallback_message,
         "prediction_generated_at_utc": prediction_generated_at.isoformat(),
         "window_start_utc": window_start.isoformat(),
         "window_end_utc": window_end.isoformat(),

@@ -1126,6 +1126,7 @@ function ActionControlPanel() {
                 {task.params?.table ? `${formatTableLabel(task.params.table)} / ${formatFieldLabel(task.params.target_field)}` : "System-wide action"}
               </p>
               {task.result?.message ? <p className="action-card-copy">{task.result.message}</p> : null}
+              {task.result?.details ? <p className="action-card-copy">{task.result.details}</p> : null}
               {task.error_message ? <p className="action-card-copy action-error-copy">{task.error_message}</p> : null}
             </article>
           ))

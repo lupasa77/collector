@@ -232,9 +232,10 @@ def _run_action_task(task_id: str, runner) -> None:
     setup_logging(os.getenv("LOG_LEVEL", "INFO"))
     try:
         result = runner()
+        result_status = str(result.get("status") or "success") if isinstance(result, dict) else "success"
         _update_action_task(
             task_id,
-            status="success",
+            status=result_status,
             finished_at=datetime.now(timezone.utc).isoformat(),
             result=result,
         )
@@ -660,10 +661,12 @@ def run_ml_train_once(request: MlActionRequest, background_tasks: BackgroundTask
         config = replace(load_ml_config(), table_name=table, target_field=resolved_target_field)
         result = run_training_cycle(config)
         return {
+            "status": result.get("status", "success"),
             "message": "ML training cycle finished.",
             "table": table,
             "target_field": resolved_target_field,
             "training_result": result,
+            "details": result.get("message"),
         }
 
     return _enqueue_action(
@@ -691,6 +694,7 @@ def run_prediction_once(request: PredictionActionRequest, background_tasks: Back
             lookahead_hours=request.lookahead_hours,
         )
         return {
+            "status": "success",
             "message": "Current forecast was generated.",
             "table": table,
             "target_field": resolved_target_field,
@@ -699,6 +703,8 @@ def run_prediction_once(request: PredictionActionRequest, background_tasks: Back
             "rows": len(payload.get("rows", [])),
             "selected_strategy": payload.get("selected_strategy"),
             "prediction_generated_at_utc": payload.get("prediction_generated_at_utc"),
+            "artifact_available": payload.get("artifact_available", True),
+            "details": payload.get("message"),
         }
 
     return _enqueue_action(
