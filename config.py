@@ -1,6 +1,8 @@
 import logging
 import os
 from dataclasses import dataclass
+from pathlib import Path
+from threading import Lock
 
 
 @dataclass(frozen=True)
@@ -17,6 +19,53 @@ class Config:
     collector_name: str
     source_timezone: str
     collector_lock_key: int
+
+
+_ENV_LOAD_LOCK = Lock()
+_ENV_ALREADY_LOADED = False
+
+
+def load_local_env(
+    env_path: str | os.PathLike[str] | None = None,
+    *,
+    override: bool = False,
+    force: bool = False,
+) -> None:
+    global _ENV_ALREADY_LOADED
+
+    with _ENV_LOAD_LOCK:
+        if _ENV_ALREADY_LOADED and env_path is None and not force:
+            return
+
+        path = Path(env_path) if env_path is not None else Path(__file__).resolve().parent / ".env"
+        if not path.exists():
+            if env_path is None:
+                _ENV_ALREADY_LOADED = True
+            return
+
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+
+            key, value = line.split("=", 1)
+            normalized_key = key.strip()
+            if not normalized_key:
+                continue
+
+            normalized_value = value.strip()
+            if len(normalized_value) >= 2 and normalized_value[0] == normalized_value[-1] and normalized_value[0] in {"'", '"'}:
+                normalized_value = normalized_value[1:-1]
+
+            if override or normalized_key not in os.environ:
+                os.environ[normalized_key] = normalized_value
+
+        if env_path is None:
+            _ENV_ALREADY_LOADED = True
 
 
 def _get_env(name: str, default: str | None = None, required: bool = False) -> str:
@@ -40,6 +89,7 @@ def _get_env_int(name: str, default: int) -> int:
 
 
 def load_config() -> Config:
+    load_local_env()
     poll_interval_seconds = _get_env_int("POLL_INTERVAL_SECONDS", 60)
     if poll_interval_seconds <= 0:
         raise ValueError("POLL_INTERVAL_SECONDS must be > 0.")

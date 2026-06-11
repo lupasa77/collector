@@ -5,6 +5,13 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+  ibex-actuals-writer:
+    build: .
+    container_name: ibex-actuals-writer
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["python", "actuals_writer.py"]
   ibex-history-api:
     build:
       context: .
@@ -15,6 +22,12 @@ services:
       - .env
     ports:
       - "${API_PORT:-8015}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
   ibex-history-frontend:
     build:
       context: .
@@ -24,7 +37,14 @@ services:
     ports:
       - "${FRONTEND_PORT:-3015}:80"
     depends_on:
-      - ibex-history-api
+      ibex-history-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:80/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
   ibex-self-learning-trainer:
     build:
       context: .
@@ -33,3 +53,10 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+  ibex-profile-scheduler:
+    build: .
+    container_name: ibex-profile-scheduler
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["python", "profile_scheduler.py"]
