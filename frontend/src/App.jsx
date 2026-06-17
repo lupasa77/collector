@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  Bar,
   CartesianGrid,
+  ComposedChart,
   Legend,
   Line,
   LineChart,
@@ -1639,9 +1641,10 @@ function SystemTab({ actions, refresh }) {
 
 function ForecastComparisonTab({ table }) {
   const isDayAheadComparison = table === "ibex_dayahead";
+  const today = new Date().toISOString().slice(0, 10);
   const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
   const maxDate = new Date(Date.now() + (isDayAheadComparison ? 3 : -1) * 86400000).toISOString().slice(0, 10);
-  const [date, setDate] = useState(yesterday);
+  const [date, setDate] = useState(isDayAheadComparison ? today : yesterday);
   const defaultField = MARKETS[table]?.defaultField ?? "last_price";
   const [targetField, setTargetField] = useState(defaultField);
   const [data, setData] = useState(null);
@@ -1652,8 +1655,11 @@ function ForecastComparisonTab({ table }) {
   useEffect(() => {
     setTargetField(MARKETS[table]?.defaultField ?? "last_price");
     setHiddenSeries({});
-    setDate((current) => (current > maxDate ? maxDate : current));
-  }, [table, maxDate]);
+    setDate((current) => {
+      if (isDayAheadComparison) return today;
+      return current > maxDate ? maxDate : current;
+    });
+  }, [table, maxDate, isDayAheadComparison, today]);
 
   const toggleSeries = useCallback((key) => {
     setHiddenSeries((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -1697,7 +1703,7 @@ function ForecastComparisonTab({ table }) {
   const hasAnyLine = hasActual || hasBaseline || hasML || hasDayAhead || hasProfileForecast || hasYesterday;
   const isFutureMode = data?.mode === "future";
   const isTodayMode = data?.mode === "today";
-  const showMetrics = hasActual && !isFutureMode && !isTodayMode;
+  const showMetrics = hasActual && !isFutureMode;
   const nowLabel = isTodayMode
     ? chartData.find((d) => d.is_future)?.label
     : null;
@@ -2263,6 +2269,408 @@ function DayaheadPlanTab() {
   );
 }
 
+// --- Profitability tab --------------------------------------------------------
+
+function isoDate(offsetDays = 0) {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+
+const PROFITABILITY_STRATEGIES = [
+  { key: "perfect", label: "Perfect", color: "#1f6f99" },
+  { key: "ml", label: "ML", color: "#0f766e" },
+  { key: "profile", label: "Profile", color: "#7b5ea7" },
+  { key: "yesterday", label: "Yesterday", color: "#b07d2f" },
+  { key: "mladen", label: "Mladen", color: "#b1492f" },
+  { key: "random", label: "Random", color: "#64717d" },
+];
+
+function strategyLabel(key) {
+  return PROFITABILITY_STRATEGIES.find((s) => s.key === key)?.label ?? key;
+}
+
+function ProfitabilityTab() {
+  const [fromDate, setFromDate] = useState(isoDate(-13));
+  const [toDate, setToDate] = useState(isoDate(0));
+  const [idleThreshold, setIdleThreshold] = useState("1");
+  const [viewMode, setViewMode] = useState("period");
+  const [profitMode, setProfitMode] = useState("actual");
+  const [backtestView, setBacktestView] = useState("cumulative");
+  const [runs, setRuns] = useState([]);
+  const [selectedRunId, setSelectedRunId] = useState("");
+  const [summary, setSummary] = useState(null);
+  const [daily, setDaily] = useState(null);
+  const [runTask, setRunTask] = useState(null);
+  const [backtestLoading, setBacktestLoading] = useState(false);
+  const [backtestError, setBacktestError] = useState("");
+  const [selectedDay, setSelectedDay] = useState("");
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const payload = await api("/api/profitability/elhim", {
+        from_date: fromDate,
+        to_date: toDate,
+        idle_threshold_kw: idleThreshold,
+      });
+      setData(payload);
+      const firstDay = payload?.per_day?.[0]?.date;
+      setSelectedDay((current) => current || firstDay || "");
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [fromDate, toDate, idleThreshold]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const loadRuns = useCallback(async () => {
+    try {
+      const payload = await api("/api/profitability/runs", { limit: 50 });
+      const rows = payload?.rows ?? [];
+      setRuns(rows);
+      setSelectedRunId((current) => current || (rows[0]?.id ? String(rows[0].id) : ""));
+    } catch (e) {
+      setBacktestError(errorMessage(e));
+    }
+  }, []);
+
+  const loadBacktest = useCallback(async (runId = selectedRunId) => {
+    if (!runId) {
+      setSummary(null);
+      setDaily(null);
+      return;
+    }
+    setBacktestLoading(true);
+    setBacktestError("");
+    try {
+      const [summaryPayload, dailyPayload] = await Promise.all([
+        api("/api/profitability/summary", { run_id: runId }),
+        api("/api/profitability/daily", { run_id: runId }),
+      ]);
+      setSummary(summaryPayload);
+      setDaily(dailyPayload);
+    } catch (e) {
+      setBacktestError(errorMessage(e));
+    } finally {
+      setBacktestLoading(false);
+    }
+  }, [selectedRunId]);
+
+  useEffect(() => { loadRuns(); }, [loadRuns]);
+  useEffect(() => { if (selectedRunId) loadBacktest(selectedRunId); }, [selectedRunId, loadBacktest]);
+
+  const runBacktest = useCallback(async () => {
+    setBacktestLoading(true);
+    setBacktestError("");
+    setRunTask(null);
+    try {
+      const task = await post("/api/actions/profitability/run", {
+        from_date: fromDate,
+        to_date: toDate,
+        seed: 42,
+      });
+      setRunTask(task);
+      if (task.run_id) setSelectedRunId(String(task.run_id));
+      let latest = task;
+      for (let i = 0; i < 120 && ["running", "queued"].includes(latest.status); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        latest = await api(`/api/actions/${task.task_id}`);
+        setRunTask({ ...latest, run_id: task.run_id ?? latest.run_id });
+      }
+      if (latest.status === "failed") {
+        throw new Error(latest.error_message || "Backtest failed.");
+      }
+      await loadRuns();
+      await loadBacktest(task.run_id ?? latest.result?.run_id);
+    } catch (e) {
+      setBacktestError(errorMessage(e));
+    } finally {
+      setBacktestLoading(false);
+    }
+  }, [fromDate, toDate, loadBacktest, loadRuns]);
+
+  const perSlot = data?.per_slot ?? [];
+  const perDay = data?.per_day ?? [];
+  const activeDay = selectedDay || perDay[0]?.date || "";
+  const slotRows = perSlot
+    .filter((row) => viewMode === "period" || row.slot_start_utc?.slice(0, 10) === activeDay)
+    .map((row) => ({
+      label: fmtSlot(row.slot_start_utc),
+      charge: -Number(row.charge_kwh || 0),
+      discharge: Number(row.discharge_kwh || 0),
+      soc: row.soc_pct == null ? null : Number(row.soc_pct),
+      revenue: Number(row.revenue_slot || 0),
+    }));
+  let cumulative = 0;
+  const revenueRows = perDay.map((row) => {
+    cumulative += Number(row.revenue_day || 0);
+    return {
+      date: row.date,
+      revenue_day: Number(row.revenue_day || 0),
+      cumulative,
+    };
+  });
+  let byStrategyCumulative = {};
+  const backtestRows = (daily?.rows ?? []).map((row) => {
+    const next = { date: row.date };
+    PROFITABILITY_STRATEGIES.forEach((strategy) => {
+      const value = Number(row[strategy.key] ?? 0);
+      byStrategyCumulative[strategy.key] = (byStrategyCumulative[strategy.key] ?? 0) + value;
+      next[strategy.key] = backtestView === "cumulative" ? byStrategyCumulative[strategy.key] : value;
+    });
+    return next;
+  });
+  const summaryStrategies = summary?.strategies ?? [];
+  const selectedRun = summary?.run ?? runs.find((run) => String(run.id) === String(selectedRunId));
+  const skippedDays = selectedRun?.skipped_days_json ?? [];
+
+  return (
+    <div className="tab-grid">
+      <Card title="Profitability" subtitle={profitMode === "actual" ? "Actual Elhim operation" : "Strategy backtest"}>
+        <div className="basis-row" style={{ marginTop: 0, marginBottom: 14 }}>
+          <button className={profitMode === "actual" ? "active" : ""} onClick={() => setProfitMode("actual")}>Actual Elhim</button>
+          <button className={profitMode === "backtest" ? "active" : ""} onClick={() => setProfitMode("backtest")}>Strategy backtest</button>
+        </div>
+        <div className="toolbar">
+          <Input label="From" type="date" value={fromDate} onChange={setFromDate} />
+          <Input label="To" type="date" value={toDate} onChange={setToDate} />
+          {profitMode === "actual" ? (
+            <>
+              <Input label="Idle kW" type="number" value={idleThreshold} onChange={setIdleThreshold} min={0} max={100} />
+              <Select
+                label="Chart"
+                value={viewMode}
+                onChange={setViewMode}
+                options={[
+                  { value: "period", label: "Period" },
+                  { value: "day", label: "Day" },
+                ]}
+              />
+              {viewMode === "day" && (
+                <Select
+                  label="Day"
+                  value={activeDay}
+                  onChange={setSelectedDay}
+                  options={perDay.map((row) => ({ value: row.date, label: row.date }))}
+                />
+              )}
+              <Btn onClick={load} loading={loading} small>Load</Btn>
+            </>
+          ) : (
+            <>
+              <Select
+                label="Saved run"
+                value={selectedRunId}
+                onChange={setSelectedRunId}
+                options={[
+                  { value: "", label: runs.length ? "Select run" : "No runs yet" },
+                  ...runs.map((run) => ({
+                    value: String(run.id),
+                    label: `#${run.id} ${run.from_date}..${run.to_date}`,
+                  })),
+                ]}
+              />
+              <Select
+                label="Chart"
+                value={backtestView}
+                onChange={setBacktestView}
+                options={[
+                  { value: "cumulative", label: "Cumulative" },
+                  { value: "daily", label: "Daily" },
+                ]}
+              />
+              <Btn onClick={runBacktest} loading={backtestLoading} small>Run backtest</Btn>
+              <Btn onClick={() => loadBacktest()} loading={backtestLoading} variant="secondary" small>Refresh</Btn>
+            </>
+          )}
+        </div>
+
+        {profitMode === "actual" && (
+          <>
+            {error && <Alert message={error} />}
+            {loading && <Spinner />}
+            {data && (
+              <>
+                <div className="metrics-strip" style={{ marginTop: 14 }}>
+                  <KvRow label="Charge" value={`${fmtNum(data.total_charge_kwh)} kWh`} />
+                  <KvRow label="Discharge" value={`${fmtNum(data.total_discharge_kwh)} kWh`} />
+                  <KvRow label="Revenue" value={`${fmtNum(data.total_revenue, 2)} BGN`} tone={Number(data.total_revenue) >= 0 ? "good" : "bad"} />
+                  <KvRow label="Battery" value={`${fmtNum(data.rated_capacity, 0)} kWh / ${fmtNum(data.rated_power, 0)} kW`} />
+                </div>
+                {data.slots_missing_price > 0 && (
+                  <Alert message={`${data.slots_missing_price} slots have no actual intraday price; revenue for them is 0.`} tone="warn" />
+                )}
+              </>
+            )}
+          </>
+        )}
+
+        {profitMode === "backtest" && (
+          <>
+            {backtestError && <Alert message={backtestError} />}
+            {runTask && ["running", "queued"].includes(runTask.status) && (
+              <Alert tone="warn" message={`Backtest #${runTask.run_id ?? selectedRunId} is ${runTask.status}.`} />
+            )}
+            {backtestLoading && <Spinner />}
+            {summary?.headline && <div className="comparison-summary">{summary.headline}</div>}
+            {selectedRun && (
+              <div className="metrics-strip" style={{ marginTop: 14 }}>
+                <KvRow label="Run" value={`#${selectedRun.id}`} />
+                <KvRow label="Period" value={`${selectedRun.from_date}..${selectedRun.to_date}`} />
+                <KvRow label="Seed" value={selectedRun.seed} />
+                <KvRow label="Skipped days" value={Array.isArray(skippedDays) ? skippedDays.length : 0} />
+              </div>
+            )}
+          </>
+        )}
+      </Card>
+
+      {profitMode === "actual" && (
+      <Card title="Charge and discharge" subtitle={viewMode === "day" ? activeDay : "Selected period"}>
+        {!loading && slotRows.length === 0 && <Empty text="No operation data for the selected period." />}
+        {slotRows.length > 0 && (
+          <ResponsiveContainer width="100%" height={320}>
+            <ComposedChart data={slotRows} margin={{ top: 8, right: 18, bottom: 4, left: 10 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(85,98,112,0.14)" />
+              <XAxis dataKey="label" tick={{ fontSize: 10, fill: "#5f6c7a" }} interval="preserveStartEnd" />
+              <YAxis yAxisId="energy" tick={{ fontSize: 11, fill: "#5f6c7a" }} />
+              <YAxis yAxisId="soc" orientation="right" domain={[0, 100]} tick={{ fontSize: 11, fill: "#5f6c7a" }} />
+              <Tooltip content={<ChartTooltip />} />
+              <Legend />
+              <Bar yAxisId="energy" dataKey="charge" name="Charge kWh" fill="#b1492f" />
+              <Bar yAxisId="energy" dataKey="discharge" name="Discharge kWh" fill="#0f766e" />
+              <Line yAxisId="soc" type="monotone" dataKey="soc" name="SoC %" stroke="#315d8b" strokeWidth={2} dot={false} connectNulls />
+            </ComposedChart>
+          </ResponsiveContainer>
+        )}
+      </Card>
+      )}
+
+      {profitMode === "actual" && (
+      <Card title="Cumulative revenue">
+        {revenueRows.length > 0 && (
+          <ResponsiveContainer width="100%" height={280}>
+            <LineChart data={revenueRows} margin={{ top: 8, right: 18, bottom: 4, left: 10 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(85,98,112,0.14)" />
+              <XAxis dataKey="date" tick={{ fontSize: 11, fill: "#5f6c7a" }} />
+              <YAxis tick={{ fontSize: 11, fill: "#5f6c7a" }} />
+              <Tooltip content={<ChartTooltip />} />
+              <Legend />
+              <Line type="monotone" dataKey="cumulative" name="Cumulative BGN" stroke="#0f766e" strokeWidth={2} dot={{ r: 3 }} />
+              <Line type="monotone" dataKey="revenue_day" name="Daily BGN" stroke="#315d8b" strokeWidth={1.8} dot={false} />
+            </LineChart>
+          </ResponsiveContainer>
+        )}
+      </Card>
+      )}
+
+      {profitMode === "actual" && perDay.length > 0 && (
+        <Card title="Daily totals" flush>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Charge kWh</th>
+                <th>Discharge kWh</th>
+                <th>Cycles</th>
+                <th>Revenue BGN</th>
+              </tr>
+            </thead>
+            <tbody>
+              {perDay.map((row) => (
+                <tr key={row.date}>
+                  <td className="td-mono">{row.date}</td>
+                  <td>{fmtNum(row.charge_kwh)}</td>
+                  <td>{fmtNum(row.discharge_kwh)}</td>
+                  <td>{fmtNum(row.cycles, 3)}</td>
+                  <td>{fmtNum(row.revenue_day, 2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+      )}
+
+      {profitMode === "backtest" && (
+        <Card title={backtestView === "cumulative" ? "Cumulative strategy revenue" : "Daily strategy revenue"}>
+          {!backtestLoading && backtestRows.length === 0 && <Empty text="Run a backtest or select a saved run." />}
+          {backtestRows.length > 0 && (
+            <ResponsiveContainer width="100%" height={320}>
+              <LineChart data={backtestRows} margin={{ top: 8, right: 18, bottom: 4, left: 10 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(85,98,112,0.14)" />
+                <XAxis dataKey="date" tick={{ fontSize: 11, fill: "#5f6c7a" }} />
+                <YAxis tick={{ fontSize: 11, fill: "#5f6c7a" }} />
+                <Tooltip content={<ChartTooltip />} />
+                <Legend />
+                {PROFITABILITY_STRATEGIES.map((strategy) => (
+                  <Line
+                    key={strategy.key}
+                    type="monotone"
+                    dataKey={strategy.key}
+                    name={strategy.label}
+                    stroke={strategy.color}
+                    strokeWidth={strategy.key === "ml" || strategy.key === "mladen" ? 2.5 : 1.8}
+                    dot={false}
+                    connectNulls
+                  />
+                ))}
+              </LineChart>
+            </ResponsiveContainer>
+          )}
+          {Array.isArray(skippedDays) && skippedDays.length > 0 && (
+            <Alert
+              tone="warn"
+              message={`Skipped days: ${skippedDays.map((d) => `${d.date} (${(d.reasons ?? []).join(", ")})`).join("; ")}`}
+            />
+          )}
+        </Card>
+      )}
+
+      {profitMode === "backtest" && summaryStrategies.length > 0 && (
+        <Card title="Strategy summary" flush>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Strategy</th>
+                <th>Total BGN</th>
+                <th>Daily mean</th>
+                <th>% Perfect</th>
+                <th>Days won vs Mladen</th>
+                <th>Worst diff</th>
+                <th>Best diff</th>
+              </tr>
+            </thead>
+            <tbody>
+              {summaryStrategies.map((row) => (
+                <tr key={row.name} className={row.name === "perfect" ? "td-best" : ""}>
+                  <td>
+                    <span style={{ color: PROFITABILITY_STRATEGIES.find((s) => s.key === row.name)?.color, fontWeight: 700 }}>
+                      {strategyLabel(row.name)}
+                    </span>
+                  </td>
+                  <td>{fmtNum(row.total, 2)}</td>
+                  <td>{fmtNum(row.daily_mean, 2)}</td>
+                  <td>{row.pct_of_perfect == null ? "-" : `${fmtNum(Number(row.pct_of_perfect) * 100, 1)}%`}</td>
+                  <td>{row.days_won_vs_mladen}</td>
+                  <td>{fmtNum(row.worst_day_diff, 2)}</td>
+                  <td>{fmtNum(row.best_day_diff, 2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+      )}
+    </div>
+  );
+}
+
 // --- Root App -----------------------------------------------------------------
 
 export default function App() {
@@ -2325,6 +2733,7 @@ export default function App() {
     { key: "training", label: "Training" },
     { key: "model", label: "Model" },
     { key: "comparison", label: "Comparison" },
+    { key: "profitability", label: "Profitability" },
     { key: "plan_ahead", label: "Plan ahead" },
     { key: "dayahead_plan", label: "Day-ahead" },
     { key: "system", label: "System" },
@@ -2399,6 +2808,7 @@ export default function App() {
         {tab === "training" && <TrainingTab table={market} mlStatus={mlStatus} refresh={refresh} />}
         {tab === "model" && <ModelTab table={market} mlStatus={mlStatus} refresh={refresh} />}
         {tab === "comparison" && <ForecastComparisonTab table={market} />}
+        {tab === "profitability" && <ProfitabilityTab />}
         {tab === "plan_ahead" && <PlanAheadTab />}
         {tab === "dayahead_plan" && <DayaheadPlanTab />}
         {tab === "system" && <SystemTab actions={actions} refresh={refresh} />}

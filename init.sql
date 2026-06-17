@@ -263,3 +263,34 @@ CREATE TABLE IF NOT EXISTS dayahead_plans (
 COMMENT ON TABLE dayahead_plans IS 'tag: ai';
 CREATE INDEX IF NOT EXISTS idx_dayahead_plans_delivery_date
     ON dayahead_plans (delivery_date);
+
+CREATE TABLE IF NOT EXISTS profitability_runs (
+    id BIGSERIAL PRIMARY KEY,
+    from_date DATE NOT NULL,
+    to_date DATE NOT NULL,
+    battery_json JSONB NOT NULL,
+    price_scale DOUBLE PRECISION NOT NULL,
+    seed INTEGER NOT NULL,
+    skipped_days_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+COMMENT ON TABLE profitability_runs IS 'tag: ai';
+
+CREATE INDEX IF NOT EXISTS idx_profitability_runs_created_at
+    ON profitability_runs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS profitability_results (
+    id BIGSERIAL PRIMARY KEY,
+    run_id BIGINT NOT NULL REFERENCES profitability_runs(id) ON DELETE CASCADE,
+    strategy TEXT NOT NULL,
+    delivery_date DATE NOT NULL,
+    revenue DOUBLE PRECISION NOT NULL,
+    soc_start_kwh DOUBLE PRECISION,
+    soc_end_kwh DOUBLE PRECISION,
+    full_cycles DOUBLE PRECISION,
+    UNIQUE(run_id, strategy, delivery_date)
+);
+COMMENT ON TABLE profitability_results IS 'tag: ai';
+
+CREATE INDEX IF NOT EXISTS idx_profitability_results_run_strategy
+    ON profitability_results (run_id, strategy);

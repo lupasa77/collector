@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from threading import Lock
 from typing import Any
@@ -37,6 +37,13 @@ from plan_pipeline import (
     get_plan_range,
     ensure_schema as ensure_plan_schema,
 )
+from profitability_backtest import (
+    create_pending_run,
+    get_daily as get_profitability_daily,
+    get_summary as get_profitability_summary,
+    list_runs as list_profitability_runs,
+    run_backtest as run_profitability_backtest,
+)
 from ml_pipeline import (
     get_dataset_scope_specs,
     get_ml_alert_rows,
@@ -51,6 +58,8 @@ from ml_pipeline import (
     resolve_target_field,
     run_training_cycle,
 )
+from mladen_reader import read_mladen_battery_metadata, read_mladen_operation
+from profitability import compute_mladen_revenue, revenue_result_to_dict
 from training_metrics import normalize_training_run_metrics
 
 TABLE_SPECS: dict[str, dict[str, Any]] = {
@@ -121,11 +130,24 @@ class PredictionActionRequest(MlActionRequest):
     forecast_mode: str | None = Field(default=None)
 
 
+class ProfitabilityBacktestRequest(BaseModel):
+    from_date: date
+    to_date: date
+    seed: int = Field(default=42)
+
+
 def get_required_env(name: str) -> str:
     value = os.getenv(name)
     if value is None or value.strip() == "":
         raise RuntimeError(f"Environment variable {name} is required.")
     return value
+
+
+def get_required_env_any(primary: str, fallback: str) -> str:
+    value = os.getenv(primary)
+    if value is not None and value.strip() != "":
+        return value
+    return get_required_env(fallback)
 
 
 def get_int_env(name: str, default: int) -> int:
@@ -134,6 +156,26 @@ def get_int_env(name: str, default: int) -> int:
         return int(value)
     except ValueError as exc:
         raise RuntimeError(f"Environment variable {name} must be int.") from exc
+
+
+def get_float_env(name: str, default: float) -> float:
+    value = os.getenv(name, str(default))
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise RuntimeError(f"Environment variable {name} must be float.") from exc
+
+
+def _connect_elhim_db():
+    return psycopg2.connect(
+        host=get_required_env_any("ELHIM_DB_HOST", "MLADEN_DB_HOST"),
+        port=get_int_env("ELHIM_DB_PORT", get_int_env("MLADEN_DB_PORT", 5432)),
+        dbname=get_required_env_any("ELHIM_DB_NAME", "MLADEN_DB_NAME"),
+        user=get_required_env_any("ELHIM_DB_USER", "MLADEN_DB_USER"),
+        password=get_required_env_any("ELHIM_DB_PASSWORD", "MLADEN_DB_PASSWORD"),
+        connect_timeout=10,
+        options="-c timezone=UTC -c default_transaction_read_only=on",
+    )
 
 
 def get_source_timezone() -> ZoneInfo:
@@ -1001,6 +1043,69 @@ def get_meta() -> dict[str, Any]:
     return payload
 
 
+@app.get("/api/profitability/elhim")
+def get_elhim_profitability(
+    from_date: date = Query(...),
+    to_date: date = Query(...),
+    idle_threshold_kw: float | None = Query(None, ge=0, le=100),
+) -> dict[str, Any]:
+    if to_date < from_date:
+        raise HTTPException(status_code=400, detail="to_date must be greater than or equal to from_date.")
+    if (to_date - from_date).days > 366:
+        raise HTTPException(status_code=400, detail="Date range is too large. Use 366 days or less.")
+
+    threshold = idle_threshold_kw if idle_threshold_kw is not None else get_float_env("ELHIM_IDLE_THRESHOLD_KW", get_float_env("MLADEN_IDLE_THRESHOLD_KW", 1.0))
+    source_tz = get_source_timezone()
+    pool = _get_pool()
+    ibex_conn = pool.getconn()
+    elhim_conn = None
+    try:
+        try:
+            elhim_conn = _connect_elhim_db()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Elhim database unavailable: {exc}") from exc
+
+        slots = read_mladen_operation(
+            elhim_conn,
+            from_date,
+            to_date,
+            idle_threshold_kw=threshold,
+        )
+        metadata = read_mladen_battery_metadata(elhim_conn)
+        result = compute_mladen_revenue(
+            ibex_conn,
+            slots,
+            rated_capacity=metadata.get("rated_capacity"),
+            rated_power=metadata.get("rated_power"),
+        )
+        payload = revenue_result_to_dict(result)
+        payload["from_date"] = from_date.isoformat()
+        payload["to_date"] = to_date.isoformat()
+        payload["idle_threshold_kw"] = threshold
+        payload["object_path"] = metadata.get("object_path")
+        return serialize_value(payload, source_tz)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if elhim_conn is not None:
+            elhim_conn.rollback()
+        ibex_conn.rollback()
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if elhim_conn is not None:
+            elhim_conn.close()
+        pool.putconn(ibex_conn)
+
+
+@app.get("/api/profitability/mladen")
+def get_mladen_profitability_compat(
+    from_date: date = Query(...),
+    to_date: date = Query(...),
+    idle_threshold_kw: float | None = Query(None, ge=0, le=100),
+) -> dict[str, Any]:
+    return get_elhim_profitability(from_date, to_date, idle_threshold_kw)
+
+
 @app.get("/api/ml/dataset/preview")
 def get_ml_dataset_preview(
     table: str = Query("ibex_during_15"),
@@ -1777,6 +1882,122 @@ def run_prediction_once(request: PredictionActionRequest, background_tasks: Back
 # ─── Comparison helpers ───────────────────────────────────────────────────────
 
 
+@app.post("/api/actions/profitability/run")
+def run_profitability_once(request: ProfitabilityBacktestRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    if request.to_date < request.from_date:
+        raise HTTPException(status_code=400, detail="to_date must be greater than or equal to from_date.")
+
+    pool = _get_pool()
+    conn = pool.getconn()
+    try:
+        run_id = create_pending_run(conn, request.from_date, request.to_date, seed=request.seed)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        pool.putconn(conn)
+
+    def runner() -> dict[str, Any]:
+        pool = _get_pool()
+        conn = pool.getconn()
+        elhim_conn = None
+        try:
+            elhim_conn = _connect_elhim_db()
+            return run_profitability_backtest(
+                conn=conn,
+                elhim_conn=elhim_conn,
+                from_date=request.from_date,
+                to_date=request.to_date,
+                seed=request.seed,
+                run_id=run_id,
+            )
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            if elhim_conn is not None:
+                elhim_conn.close()
+            pool.putconn(conn)
+
+    task = _enqueue_action(
+        background_tasks=background_tasks,
+        action_type="profitability_backtest",
+        label="Profitability backtest",
+        params={
+            "from_date": request.from_date.isoformat(),
+            "to_date": request.to_date.isoformat(),
+            "seed": request.seed,
+            "run_id": run_id,
+        },
+        runner=runner,
+    )
+    task["run_id"] = run_id
+    if isinstance(task.get("params"), dict):
+        task["params"]["run_id"] = run_id
+    return task
+
+
+@app.get("/api/profitability/runs")
+def get_profitability_runs(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    pool = _get_pool()
+    conn = pool.getconn()
+    try:
+        return serialize_value({"rows": list_profitability_runs(conn, limit=limit)}, source_tz)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        pool.putconn(conn)
+
+
+@app.get("/api/profitability/summary")
+def get_profitability_summary_endpoint(run_id: int = Query(..., ge=1)) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    pool = _get_pool()
+    conn = pool.getconn()
+    try:
+        return serialize_value(get_profitability_summary(conn, run_id), source_tz)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        pool.putconn(conn)
+
+
+@app.get("/api/profitability/daily")
+def get_profitability_daily_endpoint(run_id: int = Query(..., ge=1)) -> dict[str, Any]:
+    source_tz = get_source_timezone()
+    pool = _get_pool()
+    conn = pool.getconn()
+    try:
+        return serialize_value(get_profitability_daily(conn, run_id), source_tz)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        pool.putconn(conn)
+
+
 def _spearman_correlation(x: list[float], y: list[float]) -> float | None:
     n = len(x)
     if n < 3:
@@ -1945,10 +2166,10 @@ def get_comparison_day(
                     "time_slot": ts.isoformat(),
                     "actual": None if is_future_slot else actuals_map.get(ts),
                     "baseline": None,
-                    "ml": plan_row.get("ml_forecast") if is_future_slot else None,
-                    "dayahead": plan_row.get("dayahead_at_cutoff") if is_future_slot else None,
-                    "profile_forecast": plan_row.get("profile_forecast") if is_future_slot else None,
-                    "yesterday": plan_row.get("yesterday_baseline") if is_future_slot else None,
+                    "ml": plan_row.get("ml_forecast"),
+                    "dayahead": plan_row.get("dayahead_at_cutoff"),
+                    "profile_forecast": plan_row.get("profile_forecast"),
+                    "yesterday": plan_row.get("yesterday_baseline"),
                     "is_future": is_future_slot,
                 }
             )
@@ -1956,6 +2177,51 @@ def get_comparison_day(
         actual_count = len(actuals_map)
         is_future_day = delivery_date > today_utc
         no_plan = not plan_payload or plan_payload.get("status") != "ok"
+        plan_metric_maps: dict[str, dict[datetime, float | None]] = {
+            "baseline": {},
+            "ml": {},
+            "dayahead": {},
+            "profile_forecast": {},
+            "yesterday": {},
+        }
+        for ts, plan_row in plan_by_slot.items():
+            if day_start <= ts < day_end:
+                plan_metric_maps["ml"][ts] = plan_row.get("ml_forecast")
+                plan_metric_maps["dayahead"][ts] = plan_row.get("dayahead_at_cutoff")
+                plan_metric_maps["profile_forecast"][ts] = plan_row.get("profile_forecast")
+                plan_metric_maps["yesterday"][ts] = plan_row.get("yesterday_baseline")
+
+        def _aligned_today(pred_map: dict[datetime, float | None]) -> tuple[list[float], list[float]]:
+            av: list[float] = []
+            pv: list[float] = []
+            for ts in sorted(actuals_map):
+                p = pred_map.get(ts)
+                if p is not None:
+                    av.append(actuals_map[ts])
+                    pv.append(float(p))
+            return av, pv
+
+        metrics: dict[str, Any] = {}
+        for key, pred_map in plan_metric_maps.items():
+            av, pv = _aligned_today(pred_map)
+            metrics[key] = _compute_comparison_metrics(av, pv)
+
+        summary_text: str | None = None
+        scored = {
+            key: metrics[key]["shape_correlation"]
+            for key in ["dayahead", "profile_forecast", "ml", "yesterday"]
+            if metrics.get(key, {}).get("shape_correlation") is not None
+        }
+        if scored:
+            best_key = max(scored, key=lambda k: scored[k])
+            labels = {
+                "ml": "ML forecast",
+                "dayahead": "Day-ahead",
+                "profile_forecast": "Profile forecast",
+                "yesterday": "Yesterday baseline",
+            }
+            summary_text = f"On the elapsed part of this day, {labels.get(best_key, best_key)} matched the real curve shape best."
+
         return serialize_value(
             {
                 "date": date,
@@ -1969,8 +2235,8 @@ def get_comparison_day(
                 "incomplete_message": None,
                 "dayahead_available": any(row.get("dayahead") is not None for row in merged_rows),
                 "replay_error": None,
-                "metrics": {},
-                "summary_text": None,
+                "metrics": metrics,
+                "summary_text": summary_text,
                 "plan_status": "no_plan" if no_plan else "ok",
                 "plan_message": (plan_payload or {}).get("message") if no_plan else None,
                 "plan_cutoff_utc": (plan_payload or {}).get("cutoff_utc"),
